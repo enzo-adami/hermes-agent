@@ -1,6 +1,8 @@
 """Fallback configuration refresh and primary recovery share one expiry clock (#126516)."""
 
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,8 +18,22 @@ def _refresh_chain(agent, config_path, monkeypatch):
     GatewayRunner._apply_fallback_chain_to_agent(agent, GatewayRunner._refresh_fallback_model(runner))
 
 
+@pytest.fixture
+def fallback_url():
+    """A loopback fallback must be listening to be activated; never borrow a fixed host port."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/fallback/v1"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 @pytest.mark.platforms("linux", "macos")
-def test_fallback_config_refresh_respects_cooldown_until_its_real_deadline(monkeypatch):
+def test_fallback_config_refresh_respects_cooldown_until_its_real_deadline(monkeypatch, fallback_url):
     from agent.error_classifier import FailoverReason
     from hermes_cli.config import atomic_config_write, get_config_path
     from run_agent import AIAgent
@@ -27,7 +43,7 @@ def test_fallback_config_refresh_respects_cooldown_until_its_real_deadline(monke
         {
             "provider": "custom",
             "model": "gpt-4o-mini",
-            "base_url": "http://127.0.0.1:9/fallback/v1",
+            "base_url": fallback_url,
             "api_key": "fixture-fallback-key",
         }
     ]

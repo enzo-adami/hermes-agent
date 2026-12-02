@@ -8,11 +8,23 @@ is the inverse that ``restore_primary_runtime`` runs once its gates pass.
 from __future__ import annotations
 
 import logging
+import socket
+import sys
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
+from agent.proxy_bypass import is_loopback_host, split_host_port
+from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
 from utils import base_url_host_matches
 
 logger = logging.getLogger(__name__)
+
+# Linux and macOS refuse a closed loopback port at once; the budget only bounds a wedged stack.
+# Windows reports that refusal only after ~2 s, past the budget, so the probe is not run there.
+_LOCAL_PROBE_TIMEOUT_S = 0.5
+
+
+class LocalEndpointClosed(RuntimeError):
+    """The route resolves to a loopback port that refuses connections: no server is up on it."""
 
 
 class RouteEntryClient(NamedTuple):
@@ -60,13 +72,36 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     return RouteEntryClient(client, model, api_mode_explicit, api_mode, choice if client is not None else None)
 
 
+def _closed_local_endpoint(entry: dict[str, Any], provider: str, base_url: str) -> Optional[str]:
+    """``host:port`` when ``base_url`` is a loopback port that refuses a TCP connect, else None.
+
+    Only a refusal counts: a slow or silent port is left to the request and its own timeouts. A bare
+    llama.cpp alias is the server Hermes manages, whose resolution may just have started it.
+    """
+    host, port = split_host_port(base_url)
+    if sys.platform == "win32" or not is_loopback_host(host):
+        return None
+    if provider in LLAMACPP_ALIASES and not str(entry.get("base_url") or "").strip():
+        return None
+    port = port or (443 if base_url.lower().startswith("https:") else 80)
+    try:
+        socket.create_connection((host, port), timeout=_LOCAL_PROBE_TIMEOUT_S).close()
+    except ConnectionRefusedError:
+        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    except OSError:
+        pass
+    return None
+
+
 def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
-                     commit_pool_choice: bool = True) -> Optional[tuple[str, str]]:
+                     commit_pool_choice: bool = True, refuse_closed_local: bool = False) -> Optional[tuple[str, str]]:
     """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
     old_provider)``, or None when the provider has no usable client. Sets ``_fallback_activated``
     so the next turn's ``restore_primary_runtime`` reverts it; raises on a failed swap.
     ``commit_pool_choice=False`` leaves the pool's pick uncounted in ``agent._route_pool_choice``
-    for a caller that may still refuse the route (it calls ``.commit()`` once it keeps it)."""
+    for a caller that may still refuse the route (it calls ``.commit()`` once it keeps it).
+    ``refuse_closed_local`` (the fallback chain's walk) raises :class:`LocalEndpointClosed`, before
+    ``agent`` is touched, when the endpoint this swap resolves is a loopback port nobody listens on."""
     from agent.chat_completion_helpers import (
         _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
         _reresolve_fallback_reasoning_config, _rescope_fallback_extra_body, _update_fallback_context_compressor,
@@ -83,6 +118,8 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
         base_url, api_mode = "moa://local", "chat_completions"
     else:
         base_url = str(client.base_url)
+        if refuse_closed_local and (closed := _closed_local_endpoint(entry, provider, base_url)):
+            raise LocalEndpointClosed(f"local endpoint {closed} refuses connections (no server listening)")
         from hermes_cli.providers import is_actual_route
         if is_actual_route(provider, base_url):
             api_mode = "chat_completions"

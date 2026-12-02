@@ -5,6 +5,9 @@ fallback on the other ``base_url`` answers 429: that throttle says nothing about
 the next turn must go back to it instead of staying pinned to the rate-limited fallback.
 """
 
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,11 +15,23 @@ import pytest
 from agent.error_classifier import FailoverReason
 from run_agent import AIAgent
 
-_PRIMARY_URL = "http://127.0.0.1:9101/v1"
-_FALLBACK_URL = "http://127.0.0.1:9102/v1"
+
+@pytest.fixture(scope="module")
+def endpoints():
+    """Two reachable routes, primary first: a loopback fallback must be listening to be activated."""
+    with ExitStack() as stack:
+        urls = []
+        for _ in range(2):
+            server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler))
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(server.shutdown)
+            urls.append(f"http://127.0.0.1:{server.server_port}/v1")
+        yield urls
 
 
-def _agent(fallback):
+def _agent(fallback, primary_url):
     with (
         patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("tools.schemas.check_toolset_requirements", return_value={}),
@@ -24,7 +39,7 @@ def _agent(fallback):
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
     ):
         agent = AIAgent(
-            api_key="sk-test-primary", provider="custom", base_url=_PRIMARY_URL, model="primary-model",
+            api_key="sk-test-primary", provider="custom", base_url=primary_url, model="primary-model",
             quiet_mode=True, skip_context_files=True, skip_memory=True, fallback_model=fallback,
         )
     agent.client = MagicMock()
@@ -37,13 +52,14 @@ def _fallback_client(base_url):
     return client
 
 
-@pytest.mark.parametrize(("fb_model", "fb_url"), [
-    ("fallback-model", _FALLBACK_URL),   # same provider name, other endpoint
-    ("fallback-model", _PRIMARY_URL),    # same provider and endpoint, other model
-    ("primary-model", _FALLBACK_URL),    # same provider and model name, other endpoint
+@pytest.mark.parametrize(("fb_model", "fb_endpoint"), [
+    ("fallback-model", 1),   # same provider name, other endpoint
+    ("fallback-model", 0),   # same provider and endpoint, other model
+    ("primary-model", 1),    # same provider and model name, other endpoint
 ])
-def test_fallback_429_does_not_bench_a_primary_sharing_its_provider_name(fb_model, fb_url):
-    agent = _agent([{"provider": "custom", "model": fb_model, "base_url": fb_url}])
+def test_fallback_429_does_not_bench_a_primary_sharing_its_provider_name(fb_model, fb_endpoint, endpoints):
+    primary_url, fb_url = endpoints[0], endpoints[fb_endpoint]
+    agent = _agent([{"provider": "custom", "model": fb_model, "base_url": fb_url}], primary_url)
     with patch("agent.auxiliary_client.resolve_provider_client",
                return_value=(_fallback_client(fb_url), fb_model)):
         assert agent._try_activate_fallback(reason=FailoverReason.server_error) is True
@@ -53,14 +69,15 @@ def test_fallback_429_does_not_bench_a_primary_sharing_its_provider_name(fb_mode
 
     assert not getattr(agent, "_rate_limited_until", 0), "the fallback's 429 armed the primary's cooldown"
     assert agent._restore_primary_runtime() is True
-    assert (agent.provider, agent.model, agent.base_url.rstrip("/")) == ("custom", "primary-model", _PRIMARY_URL)
+    assert (agent.provider, agent.model, agent.base_url.rstrip("/")) == ("custom", "primary-model", primary_url)
 
 
-def test_primary_429_still_benches_the_primary():
+def test_primary_429_still_benches_the_primary(endpoints):
     """The guard narrows only chain-switches: leaving the primary on a 429 still arms its cooldown."""
-    agent = _agent([{"provider": "custom", "model": "fallback-model", "base_url": _FALLBACK_URL}])
+    primary_url, fb_url = endpoints
+    agent = _agent([{"provider": "custom", "model": "fallback-model", "base_url": fb_url}], primary_url)
     with patch("agent.auxiliary_client.resolve_provider_client",
-               return_value=(_fallback_client(_FALLBACK_URL), "fallback-model")):
+               return_value=(_fallback_client(fb_url), "fallback-model")):
         assert agent._try_activate_fallback(reason=FailoverReason.rate_limit) is True
 
     assert getattr(agent, "_rate_limited_until", 0) > 0
