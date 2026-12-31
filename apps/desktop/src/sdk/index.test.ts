@@ -382,6 +382,40 @@ describe('host workspace scope', () => {
   })
 })
 
+describe('host.hasVolatileInput', () => {
+  it('reports an attachment without consuming it, but not a persisted text draft', async () => {
+    const { clearSessionDraft, stashSessionDraft, takeSessionDraft } = await import('@/store/composer')
+    const id = 'volatile-draft'
+    const attachment = { id: 'paste', kind: 'file' as const, label: 'Pasted content' }
+
+    try {
+      stashSessionDraft(id, 'saved', [])
+      expect(host.hasVolatileInput()).toBe(false)
+      stashSessionDraft(id, '', [attachment])
+      expect(host.hasVolatileInput()).toBe(true)
+      expect(takeSessionDraft(id)).toEqual({ text: '', attachments: [attachment] })
+    } finally {
+      clearSessionDraft(id)
+    }
+    expect(host.hasVolatileInput()).toBe(false)
+  })
+
+  it('checks live page holders at call time and stops reporting them after release', async () => {
+    const { trackUnsentInput } = await import('@/store/unsent-input')
+    let pending = false
+    const release = trackUnsentInput(() => pending)
+
+    try {
+      expect(host.hasVolatileInput()).toBe(false)
+      pending = true
+      expect(host.hasVolatileInput()).toBe(true)
+    } finally {
+      release()
+    }
+    expect(host.hasVolatileInput()).toBe(false)
+  })
+})
+
 describe('host.composer draft facade', () => {
   afterEach(() => {
     setActiveSessionId(null)

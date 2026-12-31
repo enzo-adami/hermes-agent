@@ -100,6 +100,7 @@ import {
   sessionTileDelegate
 } from '@/store/session-states'
 import { runGatewayRestart } from '@/store/system-actions'
+import { holdsUnsentInput } from '@/store/unsent-input'
 import { redialWindowMachineForUserOpen } from '@/store/window-machine-redial'
 import { publishWorkspaceAgent } from '@/store/workspace-agent'
 import type { PaginatedSessions, UsageStats } from '@/types/hermes'
@@ -779,6 +780,12 @@ export const host = {
   toolsets,
   profiles,
   pluginDecisions,
+
+  /** Whether this page holds input that a reload would lose, such as an
+   *  attachment, a pending paste or an inline edit. This is the page-wide
+   *  reload guard, not a per-session draft check. Saved text alone does
+   *  not count. A false result is not permission to navigate. */
+  hasVolatileInput: holdsUnsentInput,
 
   /** Open a stored session the way core surfaces do. A plugin/Bot Mode open
    *  is navigation, not a workspace or chrome API-home switch —

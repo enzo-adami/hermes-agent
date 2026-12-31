@@ -761,6 +761,14 @@ A multi-session plugin keeps its per-session state on its side (which session
 its panel is editing) and passes that id here; the bus guarantees one
 plugin write can never land in another session's composer.
 
+**Unsaved input.** `host.hasVolatileInput()` returns the same boolean the app
+checks before an automatic reload. It covers this whole page, including
+attachments in stashed drafts, pending pastes and unsent inline edits. It
+doesn't identify a session or expose any content. Saved text alone returns
+`false`; use `host.composer.getDraft` to check text separately. Feature-detect
+on older hosts. A missing method means unknown, and `false` isn't permission
+to navigate or reload.
+
 **Migrating off DOM reach-in** (the held catalog plugins that motivated this API
 and its siblings; the pet-wallet row uses the [pet bubble](#pet-bubble) door):
 
